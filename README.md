@@ -59,6 +59,7 @@ pip install -r requirements.txt
 ```bash
 python test_gestures.py
 ```
+## Updating 
 
 ### 3. Run controller
 
