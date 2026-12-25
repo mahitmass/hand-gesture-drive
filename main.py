@@ -1,34 +1,73 @@
 """
 +=====================================================================+
-|   Touchless AI Driving Simulator & Media Controller  v2.3           |
+|   Touchless AI Driving Simulator & Media Controller  v2.4           |
 |   --------------------------------------------------                |
-|   Cross-platform (Windows + macOS) gesture controller               |
+|   Cross-platform (Windows + macOS) | Python 3.9 - 3.14+ Ready       |
+|   Auto-supports both legacy MediaPipe (<=0.10.21) & Tasks (0.10.30+)|
 |                                                                     |
-|   New in v2.3:                                                      |
-|     - FORZA HORIZON Mode: Pure WASD controls                        |
-|     - Gas / Brake: Both fists = W (Gas), Both open palms = S (Brake)|
-|     - Safety lock: If 2 hands not visible in Forza -> DO NOTHING    |
-|     - Multi-Steering Level (PWM): Little tilt = gentle turn,        |
-|       full tilt = 100% full lock sharp turn                         |
-|     - Super-Responsive Steering: Minimum tilt deadzone cut to 5 deg |
-|       and max angle tuned to 32 deg for rapid quick turns           |
+|   Profiles (Press G to cycle):                                      |
+|     - FORZA HORIZON : 2-hand WASD + PWM steering | 1-hand PC/Media  |
+|     - ASPHALT 9     : 2-hand + Head Drift/Nitro  | 1-hand PC/Media  |
+|     - NFS PAYBACK   : 2-hand + Head Drift/Nitro  | 1-hand PC/Media  |
+|     - PC MODE       : 1-hand PC/Media ONLY (No driving / No head)   |
+|                                                                     |
+|   1-Hand Gestures (ALL modes):                                      |
+|     - Open Palm          -> Mouse Cursor                            |
+|     - Fist (after palm)  -> Left Click                              |
+|     - Index Point L / R  -> Prev / Next Track (1s hold)             |
+|     - Thumbs Up / Down   -> Volume Up / Down (continuous)           |
+|     - Peace Sign (2 fig) -> Play / Pause Media                      |
 |                                                                     |
 |   Keys:                                                             |
-|     Q -> Quit   |   G -> Toggle Game   |   C -> Recalibrate Head    |
+|     Q -> Quit   |   G -> Cycle Profile   |   C -> Recalibrate Head  |
 +=====================================================================+
 """
 
-import cv2
-import mediapipe as mp
+import sys
+import os
+import subprocess
+import platform
 import math
 import time
 import threading
-import platform
-import sys
-import os
+import ssl
+import urllib.request
 
 # =====================================================================
-#  PLATFORM DETECTION
+#  AUTO-INSTALL MISSING PACKAGES (Safety Net if pip install skipped)
+# =====================================================================
+
+def _ensure_packages():
+    missing = []
+    checks = [("cv2", "opencv-python>=4.8.0"),
+              ("mediapipe", "mediapipe>=0.10.14"),
+              ("numpy", "numpy>=1.24.0")]
+    if platform.system() == "Darwin":
+        checks.append(("pynput", "pynput>=1.7.0"))
+
+    for mod, pkg in checks:
+        try:
+            __import__(mod)
+        except ImportError:
+            missing.append(pkg)
+
+    if missing:
+        print(f"[SETUP] Installing missing packages: {', '.join(missing)}")
+        res = subprocess.run([sys.executable, "-m", "pip", "install", *missing])
+        if res.returncode != 0:
+            print("[ERROR] Auto-install failed. Run: pip install -r requirements.txt")
+            sys.exit(1)
+        os.execv(sys.executable, [sys.executable] + sys.argv)
+
+_ensure_packages()
+
+import cv2
+import numpy as np
+import mediapipe as mp
+
+
+# =====================================================================
+#  PLATFORM DETECTION & INPUT LAYER (Windows + macOS)
 # =====================================================================
 
 IS_WIN = platform.system() == 'Windows'
@@ -37,116 +76,20 @@ IS_MAC = platform.system() == 'Darwin'
 if IS_WIN:
     import ctypes
     _user32 = ctypes.windll.user32
-elif IS_MAC:
     try:
-        from pynput.keyboard import Key as PKey, Controller as KbCtrl
-        from pynput.mouse import Controller as MsCtrl, Button as MsBtn
-        _kb = KbCtrl()
-        _ms = MsCtrl()
-    except ImportError:
-        print('[ERROR] macOS requires pynput.  Run:  pip install pynput')
-        sys.exit(1)
-else:
-    print('[ERROR] Unsupported platform:', platform.system())
-    sys.exit(1)
+        _user32.SetProcessDPIAware()
+    except Exception:
+        pass
 
-
-# =====================================================================
-#  CONFIGURATION
-# =====================================================================
-
-PROFILES = {
-    'FORZA HORIZON': {
-        'steer_l': 'a',
-        'steer_r': 'd',
-        'drift': 'space',
-        'nitro': 'shift',
-        'gas': 'w',
-        'brake': 's',
-        'wasd_only': True,
-        'pwm_steer': True,
-    },
-    'ASPHALT 9': {
-        'steer_l': 'left',
-        'steer_r': 'right',
-        'drift': 'down',     # Down Arrow
-        'nitro': 'space',
-        'gas': 'w',
-        'brake': 's',
-        'wasd_only': False,
-        'pwm_steer': False,
-    },
-    'NFS PAYBACK': {
-        'steer_l': 'left',
-        'steer_r': 'right',
-        'drift': 'space',    # Spacebar
-        'nitro': 'shift',    # Shift
-        'gas': 'up',         # Up Arrow
-        'brake': 'down',
-        'wasd_only': False,
-        'pwm_steer': False,
-    }
-}
-
-# Steering Sensitivity
-STEER_DEAD_ZONE = 5       # Minimum tilt in degrees to start turning (tight & snappy!)
-STEER_MAX_ANGLE = 32      # Degrees for full lock (100% steering rate for quick turns)
-
-# Head gesture
-HEAD_ROLL_THRESH   = 0.025
-NITRO_BURST_SEC    = 4.0
-
-# Media gesture
-MEDIA_DEBOUNCE_SEC = 1.0
-POINT_X_THRESH     = 0.06
-
-# Mouse control (open palm)
-MOUSE_SMOOTH   = 0.30
-MOUSE_ZONE_MIN = 0.12
-MOUSE_ZONE_MAX = 0.88
-
-# Camera & display
-CAM_INDEX   = 0
-CAM_WIDTH   = 640
-CAM_HEIGHT  = 480
-PIP_WIDTH   = 400
-PIP_HEIGHT  = 300
-PIP_WIN     = 'AI Controller'
-
-# Performance
-TARGET_FPS          = 20
-FACE_EVERY_N        = 3
-MP_HANDS_COMPLEXITY = 0
-MP_FACE_COMPLEXITY  = 0
-MP_MIN_DETECT_CONF  = 0.60
-MP_MIN_TRACK_CONF   = 0.50
-
-# Managed driving keys (bulk-released together)
-MANAGED_KEYS = {'left', 'right', 'down', 'space', 'shift', 'up', 'w', 's', 'a', 'd'}
-
-# ---- colour palette (BGR) ----
-C_GREEN   = (0, 255, 100)
-C_RED     = (0, 80, 255)
-C_CYAN    = (255, 220, 0)
-C_YELLOW  = (0, 230, 255)
-C_WHITE   = (255, 255, 255)
-C_GRAY    = (140, 140, 140)
-C_DARK    = (30, 30, 30)
-C_ORANGE  = (0, 165, 255)
-C_MAGENTA = (255, 0, 180)
-
-
-# =====================================================================
-#  PLATFORM INPUT LAYER
-# =====================================================================
-
-if IS_WIN:
     _KE_EXT   = 0x0001
     _KE_UP    = 0x0002
     _ME_LDOWN = 0x0002
     _ME_LUP   = 0x0004
-    VK_MEDIA_NEXT = 0xB0
-    VK_MEDIA_PREV = 0xB1
+    VK_MEDIA_NEXT  = 0xB0
+    VK_MEDIA_PREV  = 0xB1
+    VK_MEDIA_PAUSE = 0xB3
+    VK_VOL_UP      = 0xAF
+    VK_VOL_DOWN    = 0xAE
 
     VK = {
         'left': (0x25, True), 'right': (0x27, True),
@@ -170,7 +113,7 @@ if IS_WIN:
         _user32.keybd_event(vk, sc, _KE_UP | (_KE_EXT if ext else 0), 0)
 
     def _mouse_move(x, y):
-        _user32.SetCursorPos(x, y)
+        _user32.SetCursorPos(int(x), int(y))
 
     def _mouse_click():
         _user32.mouse_event(_ME_LDOWN, 0, 0, 0, 0)
@@ -186,8 +129,24 @@ if IS_WIN:
         time.sleep(0.02)
         _user32.keybd_event(vk, 0, _KE_EXT | _KE_UP, 0)
 
+    def send_volume(direction):
+        vk = VK_VOL_UP if direction == 'up' else VK_VOL_DOWN
+        _user32.keybd_event(vk, 0, _KE_EXT, 0)
+        time.sleep(0.02)
+        _user32.keybd_event(vk, 0, _KE_EXT | _KE_UP, 0)
+
+    def send_media_pause():
+        _user32.keybd_event(VK_MEDIA_PAUSE, 0, _KE_EXT, 0)
+        time.sleep(0.02)
+        _user32.keybd_event(VK_MEDIA_PAUSE, 0, _KE_EXT | _KE_UP, 0)
 
 elif IS_MAC:
+    from pynput.keyboard import Key as PKey, Controller as KbCtrl
+    from pynput.mouse import Controller as MsCtrl, Button as MsBtn
+    _kb = KbCtrl()
+    _ms = MsCtrl()
+    _mac_perm_warned = False
+
     _PYNPUT = {
         'left': PKey.left, 'right': PKey.right,
         'up': PKey.up, 'down': PKey.down,
@@ -196,41 +155,329 @@ elif IS_MAC:
         'w':'w','s':'s','a':'a','d':'d','q':'q','e':'e','c':'c','v':'v',
     }
 
+    def _warn_mac_perm():
+        global _mac_perm_warned
+        if not _mac_perm_warned:
+            _mac_perm_warned = True
+            print("[WARN] macOS blocked input simulation. Grant Accessibility access to "
+                  "Terminal/VS Code in: System Settings -> Privacy & Security -> Accessibility")
+
     def _key_dn(key):
-        _kb.press(_PYNPUT.get(key, key))
+        try:
+            _kb.press(_PYNPUT.get(key, key))
+        except Exception:
+            _warn_mac_perm()
 
     def _key_up(key):
-        _kb.release(_PYNPUT.get(key, key))
+        try:
+            _kb.release(_PYNPUT.get(key, key))
+        except Exception:
+            pass
 
     def _mouse_move(x, y):
-        _ms.position = (x, y)
+        try:
+            _ms.position = (int(x), int(y))
+        except Exception:
+            _warn_mac_perm()
 
     def _mouse_click():
-        _ms.press(MsBtn.left)
-        time.sleep(0.05)
-        _ms.release(MsBtn.left)
+        try:
+            _ms.press(MsBtn.left)
+            time.sleep(0.05)
+            _ms.release(MsBtn.left)
+        except Exception:
+            _warn_mac_perm()
 
     def _get_screen_size():
         try:
-            import subprocess as sp
-            out = sp.check_output(['system_profiler', 'SPDisplaysDataType'],
-                                  text=True, timeout=5)
+            import Quartz
+            bounds = Quartz.CGDisplayBounds(Quartz.CGMainDisplayID())
+            return int(bounds.size.width), int(bounds.size.height)
+        except Exception:
+            pass
+        try:
+            out = subprocess.check_output(
+                ['system_profiler', 'SPDisplaysDataType'], text=True, timeout=5
+            )
+            is_retina = 'Retina' in out
             for line in out.splitlines():
                 if 'Resolution' in line:
                     parts = line.split()
                     for i, p in enumerate(parts):
-                        if p == 'x' and i > 0 and i < len(parts) - 1:
-                            return int(parts[i-1]), int(parts[i+1])
+                        if p == 'x' and 0 < i < len(parts) - 1:
+                            w, h = int(parts[i-1]), int(parts[i+1])
+                            return (w // 2, h // 2) if is_retina else (w, h)
         except Exception:
             pass
-        return 1920, 1080
+        return 1440, 900
 
     def send_media(action):
-        _media_keys = {'next': PKey.media_next, 'prev': PKey.media_previous}
-        k = _media_keys.get(action)
-        if k:
-            _kb.press(k)
-            _kb.release(k)
+        try:
+            k = PKey.media_next if action == 'next' else PKey.media_previous
+            _kb.press(k); _kb.release(k)
+        except Exception:
+            _warn_mac_perm()
+
+    def send_volume(direction):
+        try:
+            k = PKey.media_volume_up if direction == 'up' else PKey.media_volume_down
+            _kb.press(k); _kb.release(k)
+        except Exception:
+            delta = "+ 6" if direction == 'up' else "- 6"
+            subprocess.Popen(
+                ["osascript", "-e",
+                 f"set volume output volume ((output volume of (get volume settings)) {delta})"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            )
+
+    def send_media_pause():
+        try:
+            _kb.press(PKey.media_play_pause); _kb.release(PKey.media_play_pause)
+        except Exception:
+            _warn_mac_perm()
+else:
+    print('[ERROR] Unsupported platform:', platform.system())
+    sys.exit(1)
+
+
+# =====================================================================
+#  CONFIGURATION
+# =====================================================================
+
+PROFILES = {
+    'FORZA HORIZON': {
+        'steer_l': 'a',
+        'steer_r': 'd',
+        'drift': 'space',
+        'nitro': 'shift',
+        'gas': 'w',
+        'brake': 's',
+        'wasd_only': True,
+        'pwm_steer': True,
+        'pc_mode': False,
+    },
+    'ASPHALT 9': {
+        'steer_l': 'left',
+        'steer_r': 'right',
+        'drift': 'down',
+        'nitro': 'space',
+        'gas': 'w',
+        'brake': 's',
+        'wasd_only': False,
+        'pwm_steer': False,
+        'pc_mode': False,
+    },
+    'NFS PAYBACK': {
+        'steer_l': 'left',
+        'steer_r': 'right',
+        'drift': 'space',
+        'nitro': 'shift',
+        'gas': 'up',
+        'brake': 'down',
+        'wasd_only': False,
+        'pwm_steer': False,
+        'pc_mode': False,
+    },
+    'PC MODE': {
+        'steer_l': None,
+        'steer_r': None,
+        'drift': None,
+        'nitro': None,
+        'gas': None,
+        'brake': None,
+        'wasd_only': False,
+        'pwm_steer': False,
+        'pc_mode': True,
+    },
+}
+
+# Steering Sensitivity
+STEER_DEAD_ZONE = 5
+STEER_MAX_ANGLE = 32
+
+# Head gesture
+HEAD_ROLL_THRESH   = 0.025
+NITRO_BURST_SEC    = 4.0
+
+# Media gestures
+MEDIA_DEBOUNCE_SEC = 1.0
+POINT_X_THRESH     = 0.06
+VOL_REPEAT_SEC     = 0.25
+PAUSE_COOLDOWN_SEC = 1.0
+
+# Mouse control (open palm)
+MOUSE_SMOOTH   = 0.30
+MOUSE_ZONE_MIN = 0.12
+MOUSE_ZONE_MAX = 0.88
+
+# Camera & display
+CAM_INDEX   = 0
+CAM_WIDTH   = 640
+CAM_HEIGHT  = 480
+PIP_WIDTH   = 400
+PIP_HEIGHT  = 300
+PIP_WIN     = 'AI Controller'
+
+# Performance
+TARGET_FPS          = 20
+FACE_EVERY_N        = 3
+MP_HANDS_COMPLEXITY = 0
+MP_MIN_DETECT_CONF  = 0.60
+MP_MIN_TRACK_CONF   = 0.50
+
+MANAGED_KEYS = {'left', 'right', 'down', 'space', 'shift', 'up', 'w', 's', 'a', 'd'}
+
+# Colour palette (BGR)
+C_GREEN   = (0, 255, 100)
+C_RED     = (0, 80, 255)
+C_CYAN    = (255, 220, 0)
+C_YELLOW  = (0, 230, 255)
+C_WHITE   = (255, 255, 255)
+C_GRAY    = (140, 140, 140)
+C_DARK    = (30, 30, 30)
+C_ORANGE  = (0, 165, 255)
+C_MAGENTA = (255, 0, 180)
+
+
+# =====================================================================
+#  UNIVERSAL MEDIAPIPE WRAPPER (Legacy mp.solutions + Modern mp.tasks)
+# =====================================================================
+
+MODEL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models")
+MODEL_URLS = {
+    "hand_landmarker.task": [
+        "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task",
+        "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+    ],
+    "face_landmarker.task": [
+        "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/latest/face_landmarker.task",
+        "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
+    ],
+}
+
+def _load_model_bytes(filename):
+    os.makedirs(MODEL_DIR, exist_ok=True)
+    path = os.path.join(MODEL_DIR, filename)
+
+    if not os.path.exists(path) or os.path.getsize(path) < 100_000:
+        print(f"[INFO] Downloading {filename} (first-time setup for MediaPipe Tasks)...")
+        ctx = None
+        try:
+            import certifi
+            ctx = ssl.create_default_context(cafile=certifi.where())
+        except Exception:
+            ctx = ssl.create_default_context()
+
+        downloaded = False
+        for url in MODEL_URLS[filename]:
+            for use_ctx in (ctx, ssl._create_unverified_context()):
+                try:
+                    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+                    with urllib.request.urlopen(req, context=use_ctx, timeout=30) as resp:
+                        data = resp.read()
+                    if len(data) > 100_000:
+                        with open(path, "wb") as f:
+                            f.write(data)
+                        downloaded = True
+                        break
+                except Exception:
+                    continue
+            if downloaded:
+                break
+
+        if not downloaded:
+            print(f"[ERROR] Failed to download {filename}. Check internet connection.")
+            sys.exit(1)
+        print(f"[INFO] Saved {filename}.")
+
+    with open(path, "rb") as f:
+        return f.read()
+
+
+class HandTracker:
+    """Returns a list of hands; each hand is a 21-landmark list with .x, .y, .z."""
+    def __init__(self):
+        self._use_solutions = hasattr(mp, "solutions")
+        self._last_ts = 0
+        if self._use_solutions:
+            self._det = mp.solutions.hands.Hands(
+                static_image_mode=False,
+                max_num_hands=2,
+                model_complexity=MP_HANDS_COMPLEXITY,
+                min_detection_confidence=MP_MIN_DETECT_CONF,
+                min_tracking_confidence=MP_MIN_TRACK_CONF,
+            )
+        else:
+            from mediapipe.tasks import python as mp_py
+            from mediapipe.tasks.python import vision
+            buf = _load_model_bytes("hand_landmarker.task")
+            opts = vision.HandLandmarkerOptions(
+                base_options=mp_py.BaseOptions(model_asset_buffer=buf),
+                running_mode=vision.RunningMode.VIDEO,
+                num_hands=2,
+                min_hand_detection_confidence=MP_MIN_DETECT_CONF,
+                min_hand_presence_confidence=MP_MIN_TRACK_CONF,
+                min_tracking_confidence=MP_MIN_TRACK_CONF,
+            )
+            self._det = vision.HandLandmarker.create_from_options(opts)
+
+    def process(self, rgb):
+        if self._use_solutions:
+            res = self._det.process(rgb)
+            if not res.multi_hand_landmarks:
+                return []
+            return [h.landmark for h in res.multi_hand_landmarks]
+        else:
+            self._last_ts = max(self._last_ts + 1, int(time.monotonic() * 1000))
+            mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(rgb))
+            res = self._det.detect_for_video(mp_img, self._last_ts)
+            return list(res.hand_landmarks) if res.hand_landmarks else []
+
+    def close(self):
+        self._det.close()
+
+
+class FaceTracker:
+    """Returns a single face landmark list (468 or 478 points) or None."""
+    def __init__(self):
+        self._use_solutions = hasattr(mp, "solutions")
+        self._last_ts = 0
+        if self._use_solutions:
+            self._det = mp.solutions.face_mesh.FaceMesh(
+                static_image_mode=False,
+                max_num_faces=1,
+                refine_landmarks=False,
+                min_detection_confidence=MP_MIN_DETECT_CONF,
+                min_tracking_confidence=MP_MIN_TRACK_CONF,
+            )
+        else:
+            from mediapipe.tasks import python as mp_py
+            from mediapipe.tasks.python import vision
+            buf = _load_model_bytes("face_landmarker.task")
+            opts = vision.FaceLandmarkerOptions(
+                base_options=mp_py.BaseOptions(model_asset_buffer=buf),
+                running_mode=vision.RunningMode.VIDEO,
+                num_faces=1,
+                min_face_detection_confidence=MP_MIN_DETECT_CONF,
+                min_face_presence_confidence=MP_MIN_TRACK_CONF,
+                min_tracking_confidence=MP_MIN_TRACK_CONF,
+            )
+            self._det = vision.FaceLandmarker.create_from_options(opts)
+
+    def process(self, rgb):
+        if self._use_solutions:
+            res = self._det.process(rgb)
+            if not res.multi_face_landmarks:
+                return None
+            return res.multi_face_landmarks[0].landmark
+        else:
+            self._last_ts = max(self._last_ts + 1, int(time.monotonic() * 1000))
+            mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(rgb))
+            res = self._det.detect_for_video(mp_img, self._last_ts)
+            return res.face_landmarks[0] if res.face_landmarks else None
+
+    def close(self):
+        self._det.close()
 
 
 # =====================================================================
@@ -239,12 +486,19 @@ elif IS_MAC:
 
 class CameraReader:
     def __init__(self, index=0, width=640, height=480):
-        backend = cv2.CAP_DSHOW if IS_WIN else 0
-        self.cap = cv2.VideoCapture(index, backend)
+        preferred = cv2.CAP_DSHOW if IS_WIN else (cv2.CAP_AVFOUNDATION if IS_MAC else 0)
+        self.cap = cv2.VideoCapture(index, preferred)
+        if not self.cap.isOpened():
+            self.cap = cv2.VideoCapture(index)
+
         self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
         self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
         self.cap.set(cv2.CAP_PROP_FPS, 30)
-        self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        try:
+            self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        except Exception:
+            pass
+
         self._frame = None
         self._new   = False
         self._lock  = threading.Lock()
@@ -303,13 +557,6 @@ class KeyState:
 
 
 class PwmSteering:
-    """
-    Simulates analog controller-style multi-level steering for keyboard games (like Forza).
-    Uses high-frequency duty-cycle modulation (PWM):
-      - Low tilt -> brief micro-taps (gentle smooth turning, no spinouts)
-      - Medium tilt -> 50% duty cycle
-      - High tilt (>85%) -> solid continuous hold (full lock for sharp hairpins)
-    """
     def __init__(self, cycle_period=0.08):
         self.lock = threading.Lock()
         self.active_key = None
@@ -344,12 +591,10 @@ class PwmSteering:
                 continue
 
             if duty >= 0.85:
-                # Solid hold for aggressive sharp turns
                 _key_dn(key)
                 time.sleep(0.02)
                 continue
 
-            # Fractional steering pulse
             on_time = max(0.018, self.cycle_period * duty)
             off_time = max(0.014, self.cycle_period * (1.0 - duty))
 
@@ -443,9 +688,23 @@ def is_open_palm(lm):
             lm[4].y < lm[3].y)
 
 def is_fist(lm):
-    """All four fingers curled = fist (used for mouse click & gas pedal)."""
     return (not finger_up(lm, 8, 6) and not finger_up(lm, 12, 10) and
             not finger_up(lm, 16, 14) and not finger_up(lm, 20, 18))
+
+def is_peace_sign(lm):
+    """Index + Middle up, Ring + Pinky curled -> Play/Pause (zero mouse conflict)."""
+    return (finger_up(lm, 8, 6) and finger_up(lm, 12, 10) and
+            not finger_up(lm, 16, 14) and not finger_up(lm, 20, 18))
+
+def is_thumb_up(lm):
+    """4 fingers curled + thumb extended clearly UP above index knuckle."""
+    return (is_fist(lm) and lm[4].y < lm[3].y < lm[2].y and
+            lm[4].y < lm[5].y - 0.05)
+
+def is_thumb_down(lm):
+    """4 fingers curled + thumb extended clearly DOWN below pinky knuckle."""
+    return (is_fist(lm) and lm[4].y > lm[3].y > lm[2].y and
+            lm[4].y > lm[17].y + 0.05)
 
 def map_to_screen(val, dim):
     t = (val - MOUSE_ZONE_MIN) / (MOUSE_ZONE_MAX - MOUSE_ZONE_MIN)
@@ -467,64 +726,69 @@ def head_pitch_ratio(fl):
 
 def draw_hud(frame, angle, mode, drift, nitro, label, fps, profile_name, baseline_pitch, steer_ratio=0.0):
     h, w = frame.shape[:2]
+    is_pc_mode = PROFILES[profile_name].get('pc_mode', False)
+
     ov = frame.copy()
     cv2.rectangle(ov, (0, 0), (w, 54), C_DARK, -1)
     cv2.addWeighted(ov, 0.7, frame, 0.3, 0, frame)
 
-    mc = C_CYAN if mode == 'STEERING' else (C_ORANGE if mode == 'GESTURE' else C_GRAY)
-    cv2.putText(frame, mode, (8, 16), cv2.FONT_HERSHEY_SIMPLEX, 0.42, mc, 1, cv2.LINE_AA)
+    if mode == 'STEERING': mc = C_CYAN
+    elif mode == 'PC MODE': mc = C_MAGENTA
+    elif mode == 'GESTURE': mc = C_ORANGE
+    else: mc = C_GRAY
 
+    cv2.putText(frame, mode, (8, 16), cv2.FONT_HERSHEY_SIMPLEX, 0.42, mc, 1, cv2.LINE_AA)
     cv2.putText(frame, f'[{profile_name}]', (w // 2 - 55, 16), cv2.FONT_HERSHEY_SIMPLEX, 0.42, C_WHITE, 1, cv2.LINE_AA)
-    cv2.putText(frame, "G: Game | C: Recalibrate", (w // 2 - 75, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.32, C_GRAY, 1, cv2.LINE_AA)
-    
-    if baseline_pitch is None:
+    hint = "G: Profile | Q: Quit" if is_pc_mode else "G: Profile | C: Recalibrate"
+    cv2.putText(frame, hint, (w // 2 - 75, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.32, C_GRAY, 1, cv2.LINE_AA)
+
+    if baseline_pitch is None and not is_pc_mode:
         cv2.putText(frame, "CALIBRATING HEAD...", (w // 2 - 60, 46), cv2.FONT_HERSHEY_SIMPLEX, 0.32, C_YELLOW, 1, cv2.LINE_AA)
 
-    atxt = f'{angle:+.0f} deg' if mode == 'STEERING' else '---'
-    cv2.putText(frame, atxt, (8, 34), cv2.FONT_HERSHEY_SIMPLEX, 0.38, C_WHITE, 1, cv2.LINE_AA)
+    if not is_pc_mode:
+        atxt = f'{angle:+.0f} deg' if mode == 'STEERING' else '---'
+        cv2.putText(frame, atxt, (8, 34), cv2.FONT_HERSHEY_SIMPLEX, 0.38, C_WHITE, 1, cv2.LINE_AA)
 
     cv2.putText(frame, f'{fps:.0f}', (w - 30, 14), cv2.FONT_HERSHEY_SIMPLEX, 0.35, C_GRAY, 1, cv2.LINE_AA)
 
     bx = w - 8
-    if nitro:
-        cv2.putText(frame, 'NIT', (bx - 40, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.45, C_YELLOW, 1, cv2.LINE_AA)
-    if drift:
-        cv2.putText(frame, 'DFT', (bx - 40, 46), cv2.FONT_HERSHEY_SIMPLEX, 0.45, C_MAGENTA, 1, cv2.LINE_AA)
+    if not is_pc_mode:
+        if nitro:
+            cv2.putText(frame, 'NIT', (bx - 40, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.45, C_YELLOW, 1, cv2.LINE_AA)
+        if drift:
+            cv2.putText(frame, 'DFT', (bx - 40, 46), cv2.FONT_HERSHEY_SIMPLEX, 0.45, C_MAGENTA, 1, cv2.LINE_AA)
 
     if label:
         col = C_GREEN
-        if 'BRAKE' in label:
+        if 'BRAKE' in label or 'DOWN' in label:
             col = C_RED
-        elif 'GAS' in label:
+        elif 'GAS' in label or 'UP' in label or 'PAUSE' in label:
             col = C_YELLOW
-        elif 'IDLE' in label or 'WAITING' in label:
+        elif 'IDLE' in label or 'IGNORED' in label:
             col = C_GRAY
         cv2.putText(frame, label, (8, h - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.38, col, 1, cv2.LINE_AA)
 
-    # Mini steering wheel indicator
-    cx, cy, r = w // 2, h - 30, 18
-    cv2.circle(frame, (cx, cy), r, C_GRAY, 1, cv2.LINE_AA)
-    rad = math.radians(-angle)
-    ex = int(cx + r * math.sin(rad))
-    ey = int(cy - r * math.cos(rad))
-    lc = C_GREEN if abs(angle) <= STEER_DEAD_ZONE else (C_YELLOW if abs(angle) < 20 else C_RED)
-    cv2.line(frame, (cx, cy), (ex, ey), lc, 2, cv2.LINE_AA)
+    if not is_pc_mode:
+        cx, cy, r = w // 2, h - 30, 18
+        cv2.circle(frame, (cx, cy), r, C_GRAY, 1, cv2.LINE_AA)
+        rad = math.radians(-angle)
+        ex = int(cx + r * math.sin(rad))
+        ey = int(cy - r * math.cos(rad))
+        lc = C_GREEN if abs(angle) <= STEER_DEAD_ZONE else (C_YELLOW if abs(angle) < 20 else C_RED)
+        cv2.line(frame, (cx, cy), (ex, ey), lc, 2, cv2.LINE_AA)
 
-    # Multi-level steering meter bar
-    if mode == 'STEERING' and steer_ratio > 0.0:
-        bar_w = 90
-        bar_h = 6
-        bx = w // 2 - bar_w // 2
-        by = h - 7
-        cv2.rectangle(frame, (bx, by), (bx + bar_w, by + bar_h), C_DARK, -1)
-        cv2.rectangle(frame, (bx, by), (bx + bar_w, by + bar_h), C_GRAY, 1)
-        mid = bx + bar_w // 2
-        fill_len = int((bar_w // 2) * steer_ratio)
-        meter_col = C_CYAN if steer_ratio < 0.85 else C_RED
-        if angle < 0:
-            cv2.rectangle(frame, (mid - fill_len, by + 1), (mid, by + bar_h - 1), meter_col, -1)
-        else:
-            cv2.rectangle(frame, (mid, by + 1), (mid + fill_len, by + bar_h - 1), meter_col, -1)
+        if mode == 'STEERING' and steer_ratio > 0.0:
+            bar_w, bar_h = 90, 6
+            bx, by = w // 2 - bar_w // 2, h - 7
+            cv2.rectangle(frame, (bx, by), (bx + bar_w, by + bar_h), C_DARK, -1)
+            cv2.rectangle(frame, (bx, by), (bx + bar_w, by + bar_h), C_GRAY, 1)
+            mid = bx + bar_w // 2
+            fill_len = int((bar_w // 2) * steer_ratio)
+            meter_col = C_CYAN if steer_ratio < 0.85 else C_RED
+            if angle < 0:
+                cv2.rectangle(frame, (mid - fill_len, by + 1), (mid, by + bar_h - 1), meter_col, -1)
+            else:
+                cv2.rectangle(frame, (mid, by + 1), (mid + fill_len, by + bar_h - 1), meter_col, -1)
 
 
 def draw_ring(frame, centre, progress, flash):
@@ -541,8 +805,8 @@ _HC = [(0,1),(1,2),(2,3),(3,4),(0,5),(5,6),(6,7),(7,8),
        (5,9),(9,10),(10,11),(11,12),(9,13),(13,14),(14,15),(15,16),
        (13,17),(17,18),(18,19),(19,20),(0,17)]
 
-def draw_hand(frame, hlm, w, h, col=C_GREEN):
-    pts = [(int(l.x * w), int(l.y * h)) for l in hlm.landmark]
+def draw_hand(frame, lm_list, w, h, col=C_GREEN):
+    pts = [(int(l.x * w), int(l.y * h)) for l in lm_list]
     for a, b in _HC:
         cv2.line(frame, pts[a], pts[b], col, 1, cv2.LINE_AA)
 
@@ -552,30 +816,28 @@ def draw_hand(frame, hlm, w, h, col=C_GREEN):
 # =====================================================================
 
 def main():
-    hands_det = mp.solutions.hands.Hands(
-        static_image_mode=False, max_num_hands=2,
-        model_complexity=MP_HANDS_COMPLEXITY,
-        min_detection_confidence=MP_MIN_DETECT_CONF,
-        min_tracking_confidence=MP_MIN_TRACK_CONF)
-    face_det = mp.solutions.face_mesh.FaceMesh(
-        static_image_mode=False, max_num_faces=1,
-        refine_landmarks=False,
-        min_detection_confidence=MP_MIN_DETECT_CONF,
-        min_tracking_confidence=MP_MIN_TRACK_CONF)
+    hands_det = HandTracker()
+    face_det  = FaceTracker()
 
     cam = CameraReader(CAM_INDEX, CAM_WIDTH, CAM_HEIGHT)
     if not cam.is_opened:
-        print('[ERROR] Cannot open camera. Check CAM_INDEX.')
+        print('[ERROR] Cannot open camera.')
+        if IS_MAC:
+            print('[FIX] macOS: Allow Camera access for Terminal/VS Code in '
+                  'System Settings -> Privacy & Security -> Camera.')
         return
 
     scr_w, scr_h = _get_screen_size()
-    keys  = KeyState()
+    keys         = KeyState()
     pwm_steering = PwmSteering()
-    media = MediaDebounce()
+    media        = MediaDebounce()
 
     cv2.namedWindow(PIP_WIN, cv2.WINDOW_NORMAL)
     cv2.resizeWindow(PIP_WIN, PIP_WIDTH, PIP_HEIGHT)
-    cv2.setWindowProperty(PIP_WIN, cv2.WND_PROP_TOPMOST, 1)
+    try:
+        cv2.setWindowProperty(PIP_WIN, cv2.WND_PROP_TOPMOST, 1)
+    except Exception:
+        pass
     cv2.moveWindow(PIP_WIN, 40, 40)
 
     angle       = 0.0
@@ -585,33 +847,109 @@ def main():
     nitro_on    = False
     label       = ''
     fps         = 0.0
-    
-    baseline_pitch = None
-    nitro_end_time = 0.0
-    
-    mouse_sx    = 0.5
-    mouse_sy    = 0.5
-    palm_active = False
-    was_fist    = False
-    frame_num   = 0
-    prev_time   = time.time()
-    min_dt      = 1.0 / TARGET_FPS
+
+    baseline_pitch  = None
+    nitro_end_time  = 0.0
+    mouse_sx        = 0.5
+    mouse_sy        = 0.5
+    palm_active     = False
+    was_fist        = False
+    last_vol_time   = 0.0
+    last_pause_time = 0.0
+    frame_num       = 0
+    prev_time       = time.time()
+    min_dt          = 1.0 / TARGET_FPS
 
     c_drift_on  = False
     c_nitro_on  = False
     c_drift_dir = None
 
     active_profile = 'FORZA HORIZON'
-    profile_names = list(PROFILES.keys())
+    profile_names  = list(PROFILES.keys())
 
-    plat_label = 'Win' if IS_WIN else 'Mac'
-    print(f'+--------------------------------------------+')
-    print(f'|  AI Controller v2.3  [{plat_label}]  -  RUNNING     |')
-    print(f'|  Current Profile: {active_profile:<25}|')
-    print(f'|  Press Q -> Quit                           |')
-    print(f'|  Press G -> Toggle Game Profile            |')
-    print(f'|  Press C -> Recalibrate Head Base          |')
-    print(f'+--------------------------------------------+')
+    backend_lbl = 'Solutions' if hands_det._use_solutions else 'Tasks'
+    plat_label  = 'Win' if IS_WIN else 'Mac'
+    print(f'+-----------------------------------------------+')
+    print(f'|  AI Controller v2.4   [{plat_label} | {backend_lbl:<9}]       |')
+    print(f'|  Profile: {active_profile:<35}|')
+    print(f'|  Q -> Quit  |  G -> Profile  |  C -> Calibrate|')
+    print(f'+-----------------------------------------------+')
+
+    def run_one_hand_gestures(hand_lm, frame, fw, fh, now):
+        nonlocal mouse_sx, mouse_sy, palm_active, was_fist, last_vol_time, last_pause_time
+        if is_open_palm(hand_lm):
+            palm_active = True
+            was_fist = False
+            media.update(None)
+            raw_x, raw_y = hand_lm[9].x, hand_lm[9].y
+            mouse_sx = mouse_sx * MOUSE_SMOOTH + raw_x * (1 - MOUSE_SMOOTH)
+            mouse_sy = mouse_sy * MOUSE_SMOOTH + raw_y * (1 - MOUSE_SMOOTH)
+            mx = map_to_screen(mouse_sx, scr_w)
+            my = map_to_screen(mouse_sy, scr_h)
+            _mouse_move(mx, my)
+            dot = (int(mouse_sx * fw), int(mouse_sy * fh))
+            cv2.circle(frame, dot, 8, C_MAGENTA, -1, cv2.LINE_AA)
+            cv2.circle(frame, dot, 10, C_WHITE, 1, cv2.LINE_AA)
+            return f'MOUSE ({mx},{my})'
+
+        elif is_thumb_up(hand_lm):
+            palm_active = False
+            was_fist = False
+            media.update(None)
+            if (now - last_vol_time) >= VOL_REPEAT_SEC:
+                send_volume('up')
+                last_vol_time = now
+            return 'VOLUME UP'
+
+        elif is_thumb_down(hand_lm):
+            palm_active = False
+            was_fist = False
+            media.update(None)
+            if (now - last_vol_time) >= VOL_REPEAT_SEC:
+                send_volume('down')
+                last_vol_time = now
+            return 'VOLUME DOWN'
+
+        elif is_peace_sign(hand_lm):
+            palm_active = False
+            was_fist = False
+            media.update(None)
+            if (now - last_pause_time) >= PAUSE_COOLDOWN_SEC:
+                send_media_pause()
+                last_pause_time = now
+                return 'PLAY / PAUSE [OK]'
+            return 'PLAY / PAUSE'
+
+        elif palm_active and is_fist(hand_lm):
+            media.update(None)
+            if not was_fist:
+                _mouse_click()
+                lbl = 'MOUSE [CLICK!]'
+            else:
+                lbl = 'MOUSE [FIST]'
+            was_fist = True
+            return lbl
+
+        else:
+            palm_active = False
+            was_fist = False
+            pointing  = pointing_direction(hand_lm)
+            triggered = media.update(pointing)
+
+            if   pointing == 'next': lbl = 'POINT R -> Next'
+            elif pointing == 'prev': lbl = 'POINT L -> Prev'
+            else: lbl = 'GESTURE'
+
+            wrist = hand_lm[0]
+            media.ring_center = (int(wrist.x * fw), int(wrist.y * fh) - 40)
+            if pointing and media.progress > 0:
+                draw_ring(frame, media.ring_center, media.progress, media.is_flashing)
+            elif media.is_flashing:
+                draw_ring(frame, media.ring_center, 1.0, True)
+
+            if   triggered == 'next': send_media('next'); lbl = 'NEXT [OK]'
+            elif triggered == 'prev': send_media('prev'); lbl = 'PREV [OK]'
+            return lbl
 
     try:
         while True:
@@ -626,7 +964,8 @@ def main():
 
             raw, is_new = cam.read()
             if raw is None:
-                time.sleep(0.01)
+                if cv2.waitKey(10) & 0xFF == ord('q'):
+                    break
                 continue
 
             k = cv2.waitKey(1) & 0xFF
@@ -637,6 +976,11 @@ def main():
                 active_profile = profile_names[idx]
                 keys.release_all()
                 pwm_steering.release_all()
+                nitro_end_time = 0.0
+                c_drift_on = c_nitro_on = False
+                c_drift_dir = None
+                palm_active = was_fist = False
+                media.update(None)
                 print(f'[INFO] Switched profile to: {active_profile}')
             elif k == ord('c'):
                 baseline_pitch = None
@@ -650,204 +994,162 @@ def main():
             rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             frame_num += 1
 
-            hr = hands_det.process(rgb)
-            n_hands = 0
-            left_h = right_h = None
+            p_keys     = PROFILES[active_profile]
+            is_pc_mode = p_keys.get('pc_mode', False)
+            wasd_only  = p_keys.get('wasd_only', False)
+            use_pwm    = p_keys.get('pwm_steer', False)
 
-            if hr.multi_hand_landmarks:
-                n_hands = len(hr.multi_hand_landmarks)
-                if n_hands >= 2:
-                    # Sort by screen X coordinate: ensures left_h is on screen left, right_h is on screen right
-                    h_a, h_b = hr.multi_hand_landmarks[0], hr.multi_hand_landmarks[1]
-                    if h_a.landmark[0].x < h_b.landmark[0].x:
-                        left_h, right_h = h_a, h_b
-                    else:
-                        left_h, right_h = h_b, h_a
-                    draw_hand(frame, left_h, fw, fh, C_CYAN)
-                    draw_hand(frame, right_h, fw, fh, C_GREEN)
-                elif n_hands == 1:
-                    left_h = hr.multi_hand_landmarks[0]
-                    draw_hand(frame, left_h, fw, fh, C_GREEN)
+            hands_list = hands_det.process(rgb)
+            n_hands = len(hands_list)
+            left_lm = right_lm = None
 
-            if frame_num % FACE_EVERY_N == 0:
-                fr = face_det.process(rgb)
-                c_drift_on  = False
-                c_nitro_on  = False
+            if n_hands >= 2:
+                h_a, h_b = hands_list[0], hands_list[1]
+                if h_a[0].x < h_b[0].x:
+                    left_lm, right_lm = h_a, h_b
+                else:
+                    left_lm, right_lm = h_b, h_a
+                draw_hand(frame, left_lm, fw, fh, C_GRAY if is_pc_mode else C_CYAN)
+                draw_hand(frame, right_lm, fw, fh, C_GRAY if is_pc_mode else C_GREEN)
+            elif n_hands == 1:
+                left_lm = hands_list[0]
+                draw_hand(frame, left_lm, fw, fh, C_GREEN)
+
+            # Face tracking: completely disabled in PC MODE
+            if is_pc_mode:
+                c_drift_on = c_nitro_on = False
                 c_drift_dir = None
+                drift_on = nitro_on = False
+                drift_dir = None
+            else:
+                if frame_num % FACE_EVERY_N == 0:
+                    fl = face_det.process(rgb)
+                    c_drift_on  = False
+                    c_nitro_on  = False
+                    c_drift_dir = None
 
-                if fr.multi_face_landmarks:
-                    fl = fr.multi_face_landmarks[0].landmark
-                    roll = head_roll(fl)
-                    if   roll < -HEAD_ROLL_THRESH: c_drift_on, c_drift_dir = True, 'left'
-                    elif roll >  HEAD_ROLL_THRESH: c_drift_on, c_drift_dir = True, 'right'
+                    if fl is not None:
+                        roll = head_roll(fl)
+                        if   roll < -HEAD_ROLL_THRESH: c_drift_on, c_drift_dir = True, 'left'
+                        elif roll >  HEAD_ROLL_THRESH: c_drift_on, c_drift_dir = True, 'right'
 
-                    pr = head_pitch_ratio(fl)
-                    
-                    if baseline_pitch is None:
-                        baseline_pitch = pr
-                        print(f"[INFO] Head pitch calibrated to: {baseline_pitch:.3f}")
+                        pr = head_pitch_ratio(fl)
+                        if baseline_pitch is None:
+                            baseline_pitch = pr
+                            print(f"[INFO] Head pitch calibrated to: {baseline_pitch:.3f}")
 
-                    if now < nitro_end_time:
-                        c_nitro_on = True
-                    else:
-                        # Drop of ~12% from calibrated neutral posture
-                        if pr < (baseline_pitch * 0.88):
+                        if now < nitro_end_time:
+                            c_nitro_on = True
+                        elif pr < (baseline_pitch * 0.88):
                             c_nitro_on = True
                             nitro_end_time = now + NITRO_BURST_SEC
 
-                    for idx_lm in (33, 263, 1):
-                        cv2.circle(frame, (int(fl[idx_lm].x*fw), int(fl[idx_lm].y*fh)),
-                                   2, C_YELLOW, -1, cv2.LINE_AA)
+                        for idx_lm in (33, 263, 1):
+                            cv2.circle(frame, (int(fl[idx_lm].x * fw), int(fl[idx_lm].y * fh)),
+                                       2, C_YELLOW, -1, cv2.LINE_AA)
 
-            drift_on  = c_drift_on
-            nitro_on  = c_nitro_on
-            drift_dir = c_drift_dir
-
-            # Keep nitro active if burst is still running
-            if now < nitro_end_time:
-                nitro_on = True
+                drift_on  = c_drift_on
+                nitro_on  = c_nitro_on or (now < nitro_end_time)
+                drift_dir = c_drift_dir
 
             desired     = set()
             label       = ''
             steer_ratio = 0.0
 
-            p_keys    = PROFILES[active_profile]
-            k_steer_l = p_keys['steer_l']
-            k_steer_r = p_keys['steer_r']
-            k_drift   = p_keys.get('drift', 'space')
-            k_nitro   = p_keys.get('nitro', 'shift')
-            k_gas     = p_keys['gas']
-            k_brake   = p_keys.get('brake', 's')
-            wasd_only = p_keys.get('wasd_only', False)
-            use_pwm   = p_keys.get('pwm_steer', False)
-
-            if n_hands == 2 and left_h and right_h:
-                mode = 'STEERING'
-                media.update(None)
-                angle = steering_angle(left_h.landmark[0], right_h.landmark[0])
-
-                steer_key = None
-                if abs(angle) > STEER_DEAD_ZONE:
-                    steer_ratio = min(1.0, (abs(angle) - STEER_DEAD_ZONE) / (STEER_MAX_ANGLE - STEER_DEAD_ZONE))
-                    pct = int(steer_ratio * 100)
-                    if angle < -STEER_DEAD_ZONE:
-                        steer_key = k_steer_l
-                        label = f'LEFT {pct}%'
-                    else:
-                        steer_key = k_steer_r
-                        label = f'RIGHT {pct}%'
-                else:
-                    label = 'NEUTRAL'
-
-                # Apply multi-level steering or direct key
-                if use_pwm:
-                    pwm_steering.set_steering(steer_key, steer_ratio)
-                else:
-                    pwm_steering.release_all()
-                    if steer_key:
-                        desired.add(steer_key)
-
-                # Gas / Brake detection
-                left_fist  = is_fist(left_h.landmark)
-                right_fist = is_fist(right_h.landmark)
-                left_open  = is_open_palm(left_h.landmark)
-                right_open = is_open_palm(right_h.landmark)
-
-                if left_fist and right_fist:
-                    desired.add(k_gas)
-                    label += f' +GAS[{k_gas.upper()}]'
-                elif left_open and right_open:
-                    desired.add(k_brake)
-                    label += f' +BRAKE[{k_brake.upper()}]'
-
-                # Drift & Nitro for profiles with special gestures (Asphalt / NFS)
-                if not wasd_only:
-                    if drift_on:
-                        desired.discard(k_steer_l); desired.discard(k_steer_r)
-                        desired.add(k_drift)
-                        if   drift_dir == 'left':  desired.add(k_steer_l);  label = 'DRIFT L'
-                        elif drift_dir == 'right': desired.add(k_steer_r); label = 'DRIFT R'
-
-                    if nitro_on:
-                        desired.add(k_nitro); label += ' +NIT'
-
-            elif wasd_only:
-                # Forza requirement: If two hands are not visible, DO NOTHING (all keys released)
-                mode        = 'IDLE'
-                angle       = 0.0
-                steer_ratio = 0.0
-                media.update(None)
+            # ==========================================
+            # PC MODE (1-hand gestures ONLY; no driving / no head)
+            # ==========================================
+            if is_pc_mode:
                 pwm_steering.release_all()
-                desired.clear()
-                label = 'NO HANDS (IDLE)'
+                mode  = 'PC MODE'
+                angle = 0.0
 
-            elif n_hands == 1:
-                # Mouse / media gestures for casual profiles
-                pwm_steering.release_all()
-                mode        = 'GESTURE'
-                angle       = 0.0
-                steer_ratio = 0.0
-                hand_lm     = (left_h or right_h).landmark
-
-                if is_open_palm(hand_lm):
-                    palm_active = True
-                    was_fist = False
-                    media.update(None)
-                    raw_x, raw_y = hand_lm[9].x, hand_lm[9].y
-                    mouse_sx = mouse_sx * MOUSE_SMOOTH + raw_x * (1 - MOUSE_SMOOTH)
-                    mouse_sy = mouse_sy * MOUSE_SMOOTH + raw_y * (1 - MOUSE_SMOOTH)
-                    mx = map_to_screen(mouse_sx, scr_w)
-                    my = map_to_screen(mouse_sy, scr_h)
-                    _mouse_move(mx, my)
-                    label = f'MOUSE ({mx},{my})'
-
-                    dot = (int(mouse_sx * fw), int(mouse_sy * fh))
-                    cv2.circle(frame, dot, 8, C_MAGENTA, -1, cv2.LINE_AA)
-                    cv2.circle(frame, dot, 10, C_WHITE, 1, cv2.LINE_AA)
-
-                elif palm_active and is_fist(hand_lm):
-                    media.update(None)
-                    if not was_fist:
-                        _mouse_click()
-                        label = 'MOUSE [CLICK!]'
-                    else:
-                        label = 'MOUSE [FIST]'
-                    was_fist = True
-
+                if n_hands == 1:
+                    label = run_one_hand_gestures(left_lm, frame, fw, fh, now)
                 else:
                     palm_active = False
                     was_fist = False
-                    pointing  = pointing_direction(hand_lm)
-                    triggered = media.update(pointing)
+                    media.update(None)
+                    label = '2 HANDS IGNORED (USE 1 HAND)' if n_hands >= 2 else 'NO HAND (IDLE)'
 
-                    if   pointing == 'next': label = 'POINT R -> Next'
-                    elif pointing == 'prev': label = 'POINT L -> Prev'
-                    else: label = 'GESTURE'
-
-                    wrist = hand_lm[0]
-                    media.ring_center = (int(wrist.x * fw), int(wrist.y * fh) - 40)
-                    if pointing and media.progress > 0:
-                        draw_ring(frame, media.ring_center, media.progress, media.is_flashing)
-                    elif media.is_flashing:
-                        draw_ring(frame, media.ring_center, 1.0, True)
-
-                    if   triggered == 'next': send_media('next'); label = 'NEXT [OK]'
-                    elif triggered == 'prev': send_media('prev'); label = 'PREV [OK]'
-
+            # ==========================================
+            # GAME MODES (Forza / Asphalt / NFS + 1-hand PC/Media)
+            # ==========================================
             else:
-                mode        = 'IDLE'
-                angle       = 0.0
-                steer_ratio = 0.0
-                media.update(None)
-                pwm_steering.release_all()
-                if not wasd_only:
-                    if drift_on:
-                        desired.add(k_drift)
-                        if   drift_dir == 'left':  desired.add(k_steer_l);  label = 'DRIFT L'
-                        elif drift_dir == 'right': desired.add(k_steer_r); label = 'DRIFT R'
-                    if nitro_on:
-                        desired.add(k_nitro)
-                        label = (label + ' +NIT') if label else 'NIT'
+                k_steer_l = p_keys['steer_l']
+                k_steer_r = p_keys['steer_r']
+                k_drift   = p_keys.get('drift', 'space')
+                k_nitro   = p_keys.get('nitro', 'shift')
+                k_gas     = p_keys['gas']
+                k_brake   = p_keys.get('brake', 's')
+
+                if n_hands == 2 and left_lm and right_lm:
+                    mode = 'STEERING'
+                    palm_active = False
+                    was_fist = False
+                    media.update(None)
+                    angle = steering_angle(left_lm[0], right_lm[0])
+
+                    steer_key = None
+                    if abs(angle) > STEER_DEAD_ZONE:
+                        steer_ratio = min(1.0, (abs(angle) - STEER_DEAD_ZONE) / (STEER_MAX_ANGLE - STEER_DEAD_ZONE))
+                        pct = int(steer_ratio * 100)
+                        if angle < -STEER_DEAD_ZONE:
+                            steer_key = k_steer_l
+                            label = f'LEFT {pct}%'
+                        else:
+                            steer_key = k_steer_r
+                            label = f'RIGHT {pct}%'
+                    else:
+                        label = 'NEUTRAL'
+
+                    if use_pwm:
+                        pwm_steering.set_steering(steer_key, steer_ratio)
+                    else:
+                        pwm_steering.release_all()
+                        if steer_key:
+                            desired.add(steer_key)
+
+                    if is_fist(left_lm) and is_fist(right_lm):
+                        desired.add(k_gas)
+                        label += f' +GAS[{k_gas.upper()}]'
+                    elif is_open_palm(left_lm) and is_open_palm(right_lm):
+                        desired.add(k_brake)
+                        label += f' +BRAKE[{k_brake.upper()}]'
+
+                    if not wasd_only:
+                        if drift_on:
+                            desired.discard(k_steer_l); desired.discard(k_steer_r)
+                            desired.add(k_drift)
+                            if   drift_dir == 'left':  desired.add(k_steer_l);  label = 'DRIFT L'
+                            elif drift_dir == 'right': desired.add(k_steer_r); label = 'DRIFT R'
+                        if nitro_on:
+                            desired.add(k_nitro); label += ' +NIT'
+
+                elif n_hands == 1:
+                    # 1-hand mouse & media gestures work in ALL game modes (including Forza)
+                    pwm_steering.release_all()
+                    mode  = 'GESTURE'
+                    angle = 0.0
+                    label = run_one_hand_gestures(left_lm, frame, fw, fh, now)
+
+                else:
+                    mode  = 'IDLE'
+                    angle = 0.0
+                    palm_active = False
+                    was_fist = False
+                    media.update(None)
+                    pwm_steering.release_all()
+                    if wasd_only:
+                        label = 'NO HANDS (IDLE)'
+                    else:
+                        if drift_on:
+                            desired.add(k_drift)
+                            if   drift_dir == 'left':  desired.add(k_steer_l);  label = 'DRIFT L'
+                            elif drift_dir == 'right': desired.add(k_steer_r); label = 'DRIFT R'
+                        if nitro_on:
+                            desired.add(k_nitro)
+                            label = (label + ' +NIT') if label else 'NIT'
 
             keys.apply(desired & MANAGED_KEYS)
             draw_hud(frame, angle, mode, drift_on, nitro_on, label, fps, active_profile, baseline_pitch, steer_ratio)
