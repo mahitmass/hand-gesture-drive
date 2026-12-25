@@ -1,4 +1,4 @@
-﻿# CICE - Touchless AI Driving Simulator & Media Controller v2.3
+# CICE - Touchless AI Driving Simulator & Media Controller v2.3
 
 Gesture-driven controller for DirectX/Mac games (**Forza Horizon**, **Asphalt 9**, **NFS Payback**) and media playback.
 Cross-platform: **Windows** + **macOS**.
@@ -46,26 +46,20 @@ Press **G** anytime to cycle profiles:
 
 ---
 
-## Quick Start
-
-### 1. Install dependencies
+## Quick Start (Windows & macOS — Any Python 3.9–3.14+)
 
 ```bash
 pip install -r requirements.txt
+python main.py
 ```
 
-### 2. Test gestures
+### Test gestures
 
 ```bash
 python test_gestures.py
 ```
-## Updating 
 
-### 3. Run controller
 
-```bash
-python main.py
-```
 
 - **Q** -> Quit
 - **G** -> Cycle Game Profile (Forza Horizon -> Asphalt 9 -> NFS Payback)
