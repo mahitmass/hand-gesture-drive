@@ -1,22 +1,17 @@
 """
 +=====================================================================+
-|   Touchless AI Driving Simulator & Media Controller  v2.2           |
+|   Touchless AI Driving Simulator & Media Controller  v2.3           |
 |   --------------------------------------------------                |
 |   Cross-platform (Windows + macOS) gesture controller               |
 |                                                                     |
-|   New in v2.2:                                                      |
-|     - Gas pedal: Close BOTH hands into fists while steering to Gas  |
-|     - Auto-calibrating Head Pitch for Nitro (Press 'C' to recal)    |
-|     - Nitro Burst: Triggers for exactly 4 seconds, then stops       |
-|                                                                     |
-|   Controls:                                                         |
-|     2 Hands Open    -> Steering Wheel                               |
-|     2 Hands Fists   -> Steering + Gas (Up Arrow)                    |
-|     Head Tilt       -> Drift                                        |
-|     Head Down       -> Nitro (4-second burst)                       |
-|     1 Hand open     -> Mouse cursor                                 |
-|     1 Hand fist     -> Mouse click                                  |
-|     1 Hand point    -> Media Prev/Next (1s debounce)                |
+|   New in v2.3:                                                      |
+|     - FORZA HORIZON Mode: Pure WASD controls                        |
+|     - Gas / Brake: Both fists = W (Gas), Both open palms = S (Brake)|
+|     - Safety lock: If 2 hands not visible in Forza -> DO NOTHING    |
+|     - Multi-Steering Level (PWM): Little tilt = gentle turn,        |
+|       full tilt = 100% full lock sharp turn                         |
+|     - Super-Responsive Steering: Minimum tilt deadzone cut to 5 deg |
+|       and max angle tuned to 32 deg for rapid quick turns           |
 |                                                                     |
 |   Keys:                                                             |
 |     Q -> Quit   |   G -> Toggle Game   |   C -> Recalibrate Head    |
@@ -32,9 +27,9 @@ import platform
 import sys
 import os
 
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# =====================================================================
 #  PLATFORM DETECTION
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# =====================================================================
 
 IS_WIN = platform.system() == 'Windows'
 IS_MAC = platform.system() == 'Darwin'
@@ -56,30 +51,46 @@ else:
     sys.exit(1)
 
 
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# =====================================================================
 #  CONFIGURATION
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# =====================================================================
 
 PROFILES = {
+    'FORZA HORIZON': {
+        'steer_l': 'a',
+        'steer_r': 'd',
+        'drift': 'space',
+        'nitro': 'shift',
+        'gas': 'w',
+        'brake': 's',
+        'wasd_only': True,
+        'pwm_steer': True,
+    },
     'ASPHALT 9': {
         'steer_l': 'left',
         'steer_r': 'right',
         'drift': 'down',     # Down Arrow
         'nitro': 'space',
-        'gas': 'w'           # Optional if auto-accel
+        'gas': 'w',
+        'brake': 's',
+        'wasd_only': False,
+        'pwm_steer': False,
     },
     'NFS PAYBACK': {
         'steer_l': 'left',
         'steer_r': 'right',
         'drift': 'space',    # Spacebar
         'nitro': 'shift',    # Shift
-        'gas': 'up'          # Up Arrow
+        'gas': 'up',         # Up Arrow
+        'brake': 'down',
+        'wasd_only': False,
+        'pwm_steer': False,
     }
 }
 
-# Steering
-STEER_DEAD_ZONE = 15      # degrees
-STEER_MAX_ANGLE = 60
+# Steering Sensitivity
+STEER_DEAD_ZONE = 5       # Minimum tilt in degrees to start turning (tight & snappy!)
+STEER_MAX_ANGLE = 32      # Degrees for full lock (100% steering rate for quick turns)
 
 # Head gesture
 HEAD_ROLL_THRESH   = 0.025
@@ -111,7 +122,7 @@ MP_MIN_DETECT_CONF  = 0.60
 MP_MIN_TRACK_CONF   = 0.50
 
 # Managed driving keys (bulk-released together)
-MANAGED_KEYS = {'left', 'right', 'down', 'space', 'shift', 'up', 'w'}
+MANAGED_KEYS = {'left', 'right', 'down', 'space', 'shift', 'up', 'w', 's', 'a', 'd'}
 
 # ---- colour palette (BGR) ----
 C_GREEN   = (0, 255, 100)
@@ -125,9 +136,9 @@ C_ORANGE  = (0, 165, 255)
 C_MAGENTA = (255, 0, 180)
 
 
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# =====================================================================
 #  PLATFORM INPUT LAYER
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# =====================================================================
 
 if IS_WIN:
     _KE_EXT   = 0x0001
@@ -147,11 +158,13 @@ if IS_WIN:
     }
 
     def _key_dn(key):
+        if key not in VK: return
         vk, ext = VK[key]
         sc = _user32.MapVirtualKeyW(vk, 0)
         _user32.keybd_event(vk, sc, _KE_EXT if ext else 0, 0)
 
     def _key_up(key):
+        if key not in VK: return
         vk, ext = VK[key]
         sc = _user32.MapVirtualKeyW(vk, 0)
         _user32.keybd_event(vk, sc, _KE_UP | (_KE_EXT if ext else 0), 0)
@@ -210,7 +223,7 @@ elif IS_MAC:
                             return int(parts[i-1]), int(parts[i+1])
         except Exception:
             pass
-        return 1920, 1080   # fallback
+        return 1920, 1080
 
     def send_media(action):
         _media_keys = {'next': PKey.media_next, 'prev': PKey.media_previous}
@@ -220,9 +233,9 @@ elif IS_MAC:
             _kb.release(k)
 
 
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# =====================================================================
 #  THREADED CAMERA READER
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# =====================================================================
 
 class CameraReader:
     def __init__(self, index=0, width=640, height=480):
@@ -265,30 +278,112 @@ class CameraReader:
         return self.cap.isOpened()
 
 
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-#  KEY STATE MANAGER
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# =====================================================================
+#  KEY STATE MANAGER & MULTI-LEVEL PWM STEERING
+# =====================================================================
 
 class KeyState:
     def __init__(self):
         self._held = set()
+        self._lock = threading.Lock()
 
     def apply(self, desired):
-        for k in desired - self._held:
-            _key_dn(k)
-        for k in self._held - desired:
-            _key_up(k)
-        self._held = set(desired)
+        with self._lock:
+            for k in desired - self._held:
+                _key_dn(k)
+            for k in self._held - desired:
+                _key_up(k)
+            self._held = set(desired)
 
     def release_all(self):
-        for k in list(self._held):
-            _key_up(k)
-        self._held.clear()
+        with self._lock:
+            for k in list(self._held):
+                _key_up(k)
+            self._held.clear()
 
 
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+class PwmSteering:
+    """
+    Simulates analog controller-style multi-level steering for keyboard games (like Forza).
+    Uses high-frequency duty-cycle modulation (PWM):
+      - Low tilt -> brief micro-taps (gentle smooth turning, no spinouts)
+      - Medium tilt -> 50% duty cycle
+      - High tilt (>85%) -> solid continuous hold (full lock for sharp hairpins)
+    """
+    def __init__(self, cycle_period=0.08):
+        self.lock = threading.Lock()
+        self.active_key = None
+        self.duty_cycle = 0.0
+        self.cycle_period = cycle_period
+        self.running = True
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+        self.thread.start()
+
+    def set_steering(self, key, ratio):
+        with self.lock:
+            prev_key = self.active_key
+            if not key or ratio <= 0.0:
+                self.active_key = None
+                self.duty_cycle = 0.0
+                if prev_key:
+                    _key_up(prev_key)
+            else:
+                if prev_key and prev_key != key:
+                    _key_up(prev_key)
+                self.active_key = key
+                self.duty_cycle = max(0.0, min(1.0, ratio))
+
+    def _loop(self):
+        while self.running:
+            with self.lock:
+                key = self.active_key
+                duty = self.duty_cycle
+
+            if not key or duty <= 0.0:
+                time.sleep(0.01)
+                continue
+
+            if duty >= 0.85:
+                # Solid hold for aggressive sharp turns
+                _key_dn(key)
+                time.sleep(0.02)
+                continue
+
+            # Fractional steering pulse
+            on_time = max(0.018, self.cycle_period * duty)
+            off_time = max(0.014, self.cycle_period * (1.0 - duty))
+
+            _key_dn(key)
+            t_end = time.time() + on_time
+            while time.time() < t_end and self.running:
+                with self.lock:
+                    if self.active_key != key:
+                        break
+                time.sleep(0.003)
+
+            _key_up(key)
+            t_end = time.time() + off_time
+            while time.time() < t_end and self.running:
+                with self.lock:
+                    if self.active_key != key:
+                        break
+                time.sleep(0.003)
+
+    def release_all(self):
+        with self.lock:
+            if self.active_key:
+                _key_up(self.active_key)
+                self.active_key = None
+                self.duty_cycle = 0.0
+
+    def stop(self):
+        self.running = False
+        self.release_all()
+
+
+# =====================================================================
 #  MEDIA DEBOUNCE
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# =====================================================================
 
 class MediaDebounce:
     def __init__(self, dur=MEDIA_DEBOUNCE_SEC):
@@ -322,9 +417,9 @@ class MediaDebounce:
         return time.time() < self._flash
 
 
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# =====================================================================
 #  DETECTION HELPERS
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# =====================================================================
 
 def steering_angle(lw, rw):
     return math.degrees(math.atan2(rw.y - lw.y, rw.x - lw.x))
@@ -366,11 +461,11 @@ def head_pitch_ratio(fl):
     return nc / nf if nf > 1e-4 else 1.0
 
 
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# =====================================================================
 #  UI DRAWING
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# =====================================================================
 
-def draw_hud(frame, angle, mode, drift, nitro, label, fps, profile_name, baseline_pitch):
+def draw_hud(frame, angle, mode, drift, nitro, label, fps, profile_name, baseline_pitch, steer_ratio=0.0):
     h, w = frame.shape[:2]
     ov = frame.copy()
     cv2.rectangle(ov, (0, 0), (w, 54), C_DARK, -1)
@@ -379,7 +474,7 @@ def draw_hud(frame, angle, mode, drift, nitro, label, fps, profile_name, baselin
     mc = C_CYAN if mode == 'STEERING' else (C_ORANGE if mode == 'GESTURE' else C_GRAY)
     cv2.putText(frame, mode, (8, 16), cv2.FONT_HERSHEY_SIMPLEX, 0.42, mc, 1, cv2.LINE_AA)
 
-    cv2.putText(frame, f'[{profile_name}]', (w // 2 - 45, 16), cv2.FONT_HERSHEY_SIMPLEX, 0.42, C_WHITE, 1, cv2.LINE_AA)
+    cv2.putText(frame, f'[{profile_name}]', (w // 2 - 55, 16), cv2.FONT_HERSHEY_SIMPLEX, 0.42, C_WHITE, 1, cv2.LINE_AA)
     cv2.putText(frame, "G: Game | C: Recalibrate", (w // 2 - 75, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.32, C_GRAY, 1, cv2.LINE_AA)
     
     if baseline_pitch is None:
@@ -397,15 +492,39 @@ def draw_hud(frame, angle, mode, drift, nitro, label, fps, profile_name, baselin
         cv2.putText(frame, 'DFT', (bx - 40, 46), cv2.FONT_HERSHEY_SIMPLEX, 0.45, C_MAGENTA, 1, cv2.LINE_AA)
 
     if label:
-        cv2.putText(frame, label, (8, h - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.38, C_GREEN, 1, cv2.LINE_AA)
+        col = C_GREEN
+        if 'BRAKE' in label:
+            col = C_RED
+        elif 'GAS' in label:
+            col = C_YELLOW
+        elif 'IDLE' in label or 'WAITING' in label:
+            col = C_GRAY
+        cv2.putText(frame, label, (8, h - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.38, col, 1, cv2.LINE_AA)
 
+    # Mini steering wheel indicator
     cx, cy, r = w // 2, h - 30, 18
     cv2.circle(frame, (cx, cy), r, C_GRAY, 1, cv2.LINE_AA)
     rad = math.radians(-angle)
     ex = int(cx + r * math.sin(rad))
     ey = int(cy - r * math.cos(rad))
-    lc = C_GREEN if abs(angle) <= STEER_DEAD_ZONE else C_RED
+    lc = C_GREEN if abs(angle) <= STEER_DEAD_ZONE else (C_YELLOW if abs(angle) < 20 else C_RED)
     cv2.line(frame, (cx, cy), (ex, ey), lc, 2, cv2.LINE_AA)
+
+    # Multi-level steering meter bar
+    if mode == 'STEERING' and steer_ratio > 0.0:
+        bar_w = 90
+        bar_h = 6
+        bx = w // 2 - bar_w // 2
+        by = h - 7
+        cv2.rectangle(frame, (bx, by), (bx + bar_w, by + bar_h), C_DARK, -1)
+        cv2.rectangle(frame, (bx, by), (bx + bar_w, by + bar_h), C_GRAY, 1)
+        mid = bx + bar_w // 2
+        fill_len = int((bar_w // 2) * steer_ratio)
+        meter_col = C_CYAN if steer_ratio < 0.85 else C_RED
+        if angle < 0:
+            cv2.rectangle(frame, (mid - fill_len, by + 1), (mid, by + bar_h - 1), meter_col, -1)
+        else:
+            cv2.rectangle(frame, (mid, by + 1), (mid + fill_len, by + bar_h - 1), meter_col, -1)
 
 
 def draw_ring(frame, centre, progress, flash):
@@ -428,9 +547,9 @@ def draw_hand(frame, hlm, w, h, col=C_GREEN):
         cv2.line(frame, pts[a], pts[b], col, 1, cv2.LINE_AA)
 
 
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# =====================================================================
 #  MAIN
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# =====================================================================
 
 def main():
     hands_det = mp.solutions.hands.Hands(
@@ -451,6 +570,7 @@ def main():
 
     scr_w, scr_h = _get_screen_size()
     keys  = KeyState()
+    pwm_steering = PwmSteering()
     media = MediaDebounce()
 
     cv2.namedWindow(PIP_WIN, cv2.WINDOW_NORMAL)
@@ -458,36 +578,38 @@ def main():
     cv2.setWindowProperty(PIP_WIN, cv2.WND_PROP_TOPMOST, 1)
     cv2.moveWindow(PIP_WIN, 40, 40)
 
-    angle      = 0.0
-    mode       = 'IDLE'
-    drift_on   = False
-    nitro_on   = False
-    label      = ''
-    fps        = 0.0
+    angle       = 0.0
+    steer_ratio = 0.0
+    mode        = 'IDLE'
+    drift_on    = False
+    nitro_on    = False
+    label       = ''
+    fps         = 0.0
     
     baseline_pitch = None
     nitro_end_time = 0.0
     
-    mouse_sx   = 0.5
-    mouse_sy   = 0.5
+    mouse_sx    = 0.5
+    mouse_sy    = 0.5
     palm_active = False
     was_fist    = False
-    frame_num  = 0
-    prev_time  = time.time()
-    min_dt     = 1.0 / TARGET_FPS
+    frame_num   = 0
+    prev_time   = time.time()
+    min_dt      = 1.0 / TARGET_FPS
 
     c_drift_on  = False
     c_nitro_on  = False
     c_drift_dir = None
 
-    active_profile = 'ASPHALT 9'
+    active_profile = 'FORZA HORIZON'
     profile_names = list(PROFILES.keys())
 
     plat_label = 'Win' if IS_WIN else 'Mac'
     print(f'+--------------------------------------------+')
-    print(f'|  AI Controller v2.2  [{plat_label}]  -  RUNNING     |')
+    print(f'|  AI Controller v2.3  [{plat_label}]  -  RUNNING     |')
+    print(f'|  Current Profile: {active_profile:<25}|')
     print(f'|  Press Q -> Quit                           |')
-    print(f'|  Press G -> Toggle Game                    |')
+    print(f'|  Press G -> Toggle Game Profile            |')
     print(f'|  Press C -> Recalibrate Head Base          |')
     print(f'+--------------------------------------------+')
 
@@ -514,6 +636,8 @@ def main():
                 idx = (profile_names.index(active_profile) + 1) % len(profile_names)
                 active_profile = profile_names[idx]
                 keys.release_all()
+                pwm_steering.release_all()
+                print(f'[INFO] Switched profile to: {active_profile}')
             elif k == ord('c'):
                 baseline_pitch = None
                 print('[INFO] Head baseline recalibrating...')
@@ -530,13 +654,20 @@ def main():
             n_hands = 0
             left_h = right_h = None
 
-            if hr.multi_hand_landmarks and hr.multi_handedness:
+            if hr.multi_hand_landmarks:
                 n_hands = len(hr.multi_hand_landmarks)
-                for hlm, hcls in zip(hr.multi_hand_landmarks, hr.multi_handedness):
-                    tag = hcls.classification[0].label
-                    if tag == 'Left':  left_h  = hlm
-                    else:              right_h = hlm
-                    draw_hand(frame, hlm, fw, fh, C_CYAN if tag == 'Left' else C_GREEN)
+                if n_hands >= 2:
+                    # Sort by screen X coordinate: ensures left_h is on screen left, right_h is on screen right
+                    h_a, h_b = hr.multi_hand_landmarks[0], hr.multi_hand_landmarks[1]
+                    if h_a.landmark[0].x < h_b.landmark[0].x:
+                        left_h, right_h = h_a, h_b
+                    else:
+                        left_h, right_h = h_b, h_a
+                    draw_hand(frame, left_h, fw, fh, C_CYAN)
+                    draw_hand(frame, right_h, fw, fh, C_GREEN)
+                elif n_hands == 1:
+                    left_h = hr.multi_hand_landmarks[0]
+                    draw_hand(frame, left_h, fw, fh, C_GREEN)
 
             if frame_num % FACE_EVERY_N == 0:
                 fr = face_det.process(rgb)
@@ -572,47 +703,91 @@ def main():
             nitro_on  = c_nitro_on
             drift_dir = c_drift_dir
 
-            # Keep nitro active if burst is still running (sync for non-face frames)
+            # Keep nitro active if burst is still running
             if now < nitro_end_time:
                 nitro_on = True
 
-            desired = set()
-            label   = ''
-            
-            p_keys = PROFILES[active_profile]
+            desired     = set()
+            label       = ''
+            steer_ratio = 0.0
+
+            p_keys    = PROFILES[active_profile]
             k_steer_l = p_keys['steer_l']
             k_steer_r = p_keys['steer_r']
-            k_drift   = p_keys['drift']
-            k_nitro   = p_keys['nitro']
+            k_drift   = p_keys.get('drift', 'space')
+            k_nitro   = p_keys.get('nitro', 'shift')
             k_gas     = p_keys['gas']
+            k_brake   = p_keys.get('brake', 's')
+            wasd_only = p_keys.get('wasd_only', False)
+            use_pwm   = p_keys.get('pwm_steer', False)
 
             if n_hands == 2 and left_h and right_h:
                 mode = 'STEERING'
                 media.update(None)
                 angle = steering_angle(left_h.landmark[0], right_h.landmark[0])
 
-                if   angle < -STEER_DEAD_ZONE: desired.add(k_steer_l);  label = f'LEFT ({angle:.0f})'
-                elif angle >  STEER_DEAD_ZONE: desired.add(k_steer_r); label = f'RIGHT ({angle:.0f})'
-                else: label = 'NEUTRAL'
-                
-                # Check for Gas (Both hands closed into fists)
-                if is_fist(left_h.landmark) and is_fist(right_h.landmark):
+                steer_key = None
+                if abs(angle) > STEER_DEAD_ZONE:
+                    steer_ratio = min(1.0, (abs(angle) - STEER_DEAD_ZONE) / (STEER_MAX_ANGLE - STEER_DEAD_ZONE))
+                    pct = int(steer_ratio * 100)
+                    if angle < -STEER_DEAD_ZONE:
+                        steer_key = k_steer_l
+                        label = f'LEFT {pct}%'
+                    else:
+                        steer_key = k_steer_r
+                        label = f'RIGHT {pct}%'
+                else:
+                    label = 'NEUTRAL'
+
+                # Apply multi-level steering or direct key
+                if use_pwm:
+                    pwm_steering.set_steering(steer_key, steer_ratio)
+                else:
+                    pwm_steering.release_all()
+                    if steer_key:
+                        desired.add(steer_key)
+
+                # Gas / Brake detection
+                left_fist  = is_fist(left_h.landmark)
+                right_fist = is_fist(right_h.landmark)
+                left_open  = is_open_palm(left_h.landmark)
+                right_open = is_open_palm(right_h.landmark)
+
+                if left_fist and right_fist:
                     desired.add(k_gas)
-                    label += ' +GAS'
+                    label += f' +GAS[{k_gas.upper()}]'
+                elif left_open and right_open:
+                    desired.add(k_brake)
+                    label += f' +BRAKE[{k_brake.upper()}]'
 
-                if drift_on:
-                    desired.discard(k_steer_l); desired.discard(k_steer_r)
-                    desired.add(k_drift)
-                    if   drift_dir == 'left':  desired.add(k_steer_l);  label = 'DRIFT L'
-                    elif drift_dir == 'right': desired.add(k_steer_r); label = 'DRIFT R'
+                # Drift & Nitro for profiles with special gestures (Asphalt / NFS)
+                if not wasd_only:
+                    if drift_on:
+                        desired.discard(k_steer_l); desired.discard(k_steer_r)
+                        desired.add(k_drift)
+                        if   drift_dir == 'left':  desired.add(k_steer_l);  label = 'DRIFT L'
+                        elif drift_dir == 'right': desired.add(k_steer_r); label = 'DRIFT R'
 
-                if nitro_on:
-                    desired.add(k_nitro); label += ' +NIT'
+                    if nitro_on:
+                        desired.add(k_nitro); label += ' +NIT'
+
+            elif wasd_only:
+                # Forza requirement: If two hands are not visible, DO NOTHING (all keys released)
+                mode        = 'IDLE'
+                angle       = 0.0
+                steer_ratio = 0.0
+                media.update(None)
+                pwm_steering.release_all()
+                desired.clear()
+                label = 'NO HANDS (IDLE)'
 
             elif n_hands == 1:
-                mode  = 'GESTURE'
-                angle = 0.0
-                hand_lm = (left_h or right_h).landmark
+                # Mouse / media gestures for casual profiles
+                pwm_steering.release_all()
+                mode        = 'GESTURE'
+                angle       = 0.0
+                steer_ratio = 0.0
+                hand_lm     = (left_h or right_h).landmark
 
                 if is_open_palm(hand_lm):
                     palm_active = True
@@ -660,18 +835,22 @@ def main():
                     elif triggered == 'prev': send_media('prev'); label = 'PREV [OK]'
 
             else:
-                mode = 'IDLE'; angle = 0.0
+                mode        = 'IDLE'
+                angle       = 0.0
+                steer_ratio = 0.0
                 media.update(None)
-                if drift_on:
-                    desired.add(k_drift)
-                    if   drift_dir == 'left':  desired.add(k_steer_l);  label = 'DRIFT L'
-                    elif drift_dir == 'right': desired.add(k_steer_r); label = 'DRIFT R'
-                if nitro_on:
-                    desired.add(k_nitro)
-                    label = (label + ' +NIT') if label else 'NIT'
+                pwm_steering.release_all()
+                if not wasd_only:
+                    if drift_on:
+                        desired.add(k_drift)
+                        if   drift_dir == 'left':  desired.add(k_steer_l);  label = 'DRIFT L'
+                        elif drift_dir == 'right': desired.add(k_steer_r); label = 'DRIFT R'
+                    if nitro_on:
+                        desired.add(k_nitro)
+                        label = (label + ' +NIT') if label else 'NIT'
 
             keys.apply(desired & MANAGED_KEYS)
-            draw_hud(frame, angle, mode, drift_on, nitro_on, label, fps, active_profile, baseline_pitch)
+            draw_hud(frame, angle, mode, drift_on, nitro_on, label, fps, active_profile, baseline_pitch, steer_ratio)
 
             if fw != PIP_WIDTH or fh != PIP_HEIGHT:
                 small = cv2.resize(frame, (PIP_WIDTH, PIP_HEIGHT), interpolation=cv2.INTER_LINEAR)
@@ -684,6 +863,7 @@ def main():
     finally:
         print('[INFO] Releasing keys & cleaning up ...')
         keys.release_all()
+        pwm_steering.stop()
         hands_det.close()
         face_det.close()
         cam.release()
